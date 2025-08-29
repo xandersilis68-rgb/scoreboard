@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Advanced Volleyball AI Scorer</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection"></script>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            text-align: center;
+        }
+        #videoContainer {
+            position: relative;
+            display: inline-block;
+        }
+        #video {
+            border: 2px solid #000;
+        }
+        #canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            pointer-events: none;
+        }
+        #scoreboard {
+            margin-top: 20px;
+            font-size: 24px;
+        }
+        #status {
+            margin-top: 10px;
+            font-size: 18px;
+        }
+        button {
+            margin: 5px;
+            padding: 10px;
+            font-size: 16px;
+        }
+    </style>
+</head>
+<body>
+    <h1>Advanced Volleyball AI Scorer</h1>
+    <p>This advanced web app uses TensorFlow.js for object detection (ball and players) and pose estimation to improve accuracy in automatic volleyball scoring. It includes a Kalman filter for smoother ball tracking and basic touch detection for better scoring logic. Manual scoreboard is also included.</p>
+    <p><strong>Note:</strong> Position the camera to view the entire court with the net in the center (video width/2). Left side: Team A court, Right side: Team B court. Auto-scoring uses heuristics and may still have errors; use manual buttons for precision.</p>
+    
+    <div id="videoContainer">
+        <video id="video" width="640" height="480" autoplay playsinline></video>
+        <canvas id="canvas" width="640" height="480"></canvas>
+    </div>
+    
+    <div id="scoreboard">
+        Team A Score: <span id="scoreA">0</span> <br>
+        Team B Score: <span id="scoreB">0</span> <br>
+        <button onclick="incrementA()">Point for Team A</button>
+        <button onclick="incrementB()">Point for Team B</button>
+        <button onclick="resetScores()">Reset Scores</button>
+    </div>
+    
+    <div id="status">Loading models...</div>
+    
+    <script>
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const status = document.getElementById('status');
+        const scoreAElement = document.getElementById('scoreA');
+        const scoreBElement = document.getElementById('scoreB');
+        
+        let objectModel;
+        let poseModel;
+        let scoreA = 0;
+        let scoreB = 0;
+        let kalmanState = null;
+        let lastBallPosition = null;
+        let ballNotDetectedFrames = 0;
+        const detectionThreshold = 10; // Increased for better stability
+        const groundThreshold = 400; // Y-position considered "ground"
+        const netCenter = 320; // Center of video for net
+        const touchDistance = 50; // Pixel distance for ball-player touch
+        let lastTouchSide = null; // 'A' or 'B'
+        const dt = 1/30; // Approximate time step (30 fps)
+        
+        // Access camera
+        navigator.mediaDevices.getUserMedia({ video: true })
+            .then(stream => {
+                video.srcObject = stream;
+                video.play();
+            })
+            .catch(error => {
+                console.error('Error accessing camera:', error);
+                status.innerText = 'Error accessing camera.';
+            });
+        
+        // Load models
+        async function loadModels() {
+            status.innerText = 'Loading object detection model...';
+            objectModel = await cocoSsd.load();
+            status.innerText = 'Loading pose detection model...';
+            const detectorConfig = {modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING};
+            poseModel = await poseDetection.createDetector(poseDetection.SupportedModels.MoveNet, detectorConfig);
+            status.innerText = 'Models loaded. Detecting...';
+            detect();
+        }
+        
+        loadModels();
+        
+        // Kalman Filter implementation using tf.js for matrix ops
+        class KalmanFilter {
+            constructor() {
+                // State: [x, vx, y, vy]
+                this.state = tf.tensor2d([[320, 0, 240, 0]], [1, 4]); // Initial guess: center, no velocity
+                this.cov = tf.eye(4).mul(tf.scalar(1000)); // High initial uncertainty
+                this.transition = tf.tensor2d([
+                    [1, dt, 0, 0],
+                    [0, 1, 0, 0],
+                    [0, 0, 1, dt],
+                    [0, 0, 0, 1]
+                ]);
+                this.observationMatrix = tf.tensor2d([
+                    [1, 0, 0, 0],
+                    [0, 0, 1, 0]
+                ]);
+                this.processNoise = tf.eye(4).mul(tf.scalar(0.1)); // Small process noise
+                this.measurementNoise = tf.eye(2).mul(tf.scalar(10)); // Measurement noise
+            }
+            
+            predict() {
+                this.state = tf.matMul(this.transition, this.state.transpose()).transpose();
+                this.cov = tf.matMul(this.transition, tf.matMul(this.cov, this.transition.transpose())).add(this.processNoise);
+            }
+            
+            update(measurement) {
+                if (!measurement) return;
+                const meas = tf.tensor2d([measurement], [1, 2]);
+                const projectedMean = tf.matMul(this.observationMatrix, this.state.transpose()).transpose();
+                const projectedCov = tf.matMul(this.observationMatrix, tf.matMul(this.cov, this.observationMatrix.transpose())).add(this.measurementNoise);
+                
+                const kalmanGain = tf.matMul(this.cov, tf.matMul(this.observationMatrix.transpose(), projectedCov.inverse()));
+                
+                const innovation = meas.sub(projectedMean);
+                this.state = this.state.add(tf.matMul(kalmanGain, innovation.transpose()).transpose());
+                const size = kalmanGain.shape[0];
+                const identity = tf.eye(size);
+                this.cov = tf.matMul(identity.sub(tf.matMul(kalmanGain, this.observationMatrix)), this.cov);
+            }
+            
+            getPosition() {
+                return this.state.dataSync().slice(0, 3, 2); // x, y
+            }
+        }
+        
+        let kalman = new KalmanFilter();
+        
+        async function detect() {
+            // Object detection
+            const predictions = await objectModel.detect(video);
+            
+            // Clear canvas
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            let ballDetected = false;
+            let ballBBox = null;
+            let playerKeypoints = [];
+            
+            // Process predictions
+            predictions.forEach(pred => {
+                const { class: label, score, bbox } = pred;
+                if (score > 0.5) {
+                    const [x, y, width, height] = bbox;
+                    ctx.strokeStyle = label === 'sports ball' ? '#FF0000' : '#00FF00';
+                    ctx.lineWidth = 2;
+                    ctx.strokeRect(x, y, width, height);
+                    ctx.fillStyle = ctx.strokeStyle;
+                    ctx.fillText(`${label} (${Math.round(score * 100)}%)`, x, y - 5);
+                    
+                    if (label === 'sports ball') {
+                        ballDetected = true;
+                        ballBBox = { x: x + width / 2, y: y + height / 2, width, height };
+                    } else if (label === 'person') {
+                        // Get poses for persons
+                        const poses = await poseModel.estimatePoses(video);
+                        poses.forEach(pose => {
+                            playerKeypoints.push(...pose.keypoints.filter(kp => kp.score > 0.5));
+                        });
+                    }
+                }
+            });
+            
+            // Kalman update
+            kalman.predict();
+            if (ballDetected) {
+                kalman.update([ballBBox.x, ballBBox.y]);
+                ballNotDetectedFrames = 0;
+                lastBallPosition = kalman.getPosition();
+            } else {
+                ballNotDetectedFrames++;
+                lastBallPosition = kalman.getPosition();
+            }
+            
+            // Draw predicted ball position
+            if (lastBallPosition) {
+                ctx.fillStyle = '#FFFF00';
+                ctx.beginPath();
+                ctx.arc(lastBallPosition[0], lastBallPosition[1], 5, 0, 2 * Math.PI);
+                ctx.fill();
+            }
+            
+            // Touch detection
+            if (ballDetected && playerKeypoints.length > 0) {
+                for (let kp of playerKeypoints) {
+                    const dist = Math.hypot(ballBBox.x - kp.x, ballBBox.y - kp.y);
+                    if (dist < touchDistance) {
+                        lastTouchSide = ballBBox.x < netCenter ? 'A' : 'B';
+                        break;
+                    }
+                }
+            }
+            
+            // Auto-scoring logic (improved with Kalman velocity)
+            const [x, vx, y, vy] = kalman.state.dataSync();
+            if (vy > 0 && y > groundThreshold) {
+                // Ball moving down and near ground
+                const scoringSide = x < netCenter ? 'B' : 'A'; // Point to opposite side
+                if (lastTouchSide === 'A') scoringSide = 'B';
+                else if (lastTouchSide === 'B') scoringSide = 'A';
+                
+                if (scoringSide === 'A') {
+                    incrementA(true);
+                    status.innerText = 'Point for Team A! (Auto-detected)';
+                } else {
+                    incrementB(true);
+                    status.innerText = 'Point for Team B! (Auto-detected)';
+                }
+                lastTouchSide = null;
+            } else if (ballNotDetectedFrames > detectionThreshold && lastBallPosition) {
+                // Ball disappeared
+                const scoringSide = lastBallPosition[0] < netCenter ? 'B' : 'A';
+                if (scoringSide === 'A') {
+                    incrementA(true);
+                    status.innerText = 'Point for Team A! (Disappearance)';
+                } else {
+                    incrementB(true);
+                    status.innerText = 'Point for Team B! (Disappearance)';
+                }
+                lastTouchSide = null;
+            }
+            
+            // Continue detection
+            requestAnimationFrame(detect);
+        }
+        
+        // Manual score functions
+        function incrementA(auto = false) {
+            scoreA++;
+            scoreAElement.innerText = scoreA;
+            if (!auto) status.innerText = 'Point for Team A (Manual)';
+        }
+        
+        function incrementB(auto = false) {
+            scoreB++;
+            scoreBElement.innerText = scoreB;
+            if (!auto) status.innerText = 'Point for Team B (Manual)';
+        }
+        
+        function resetScores() {
+            scoreA = 0;
+            scoreB = 0;
+            scoreAElement.innerText = 0;
+            scoreBElement.innerText = 0;
+            status.innerText = 'Scores reset.';
+            kalman = new KalmanFilter(); // Reset Kalman
+            lastTouchSide = null;
+        }
+    </script>
+</body>
+</html>
